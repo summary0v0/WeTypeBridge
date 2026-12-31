@@ -1,0 +1,18 @@
+# Local Windows build outputs
+*.exe
+*.pdb
+*.ilk
+bin/
+obj/
+.vs/
+*.user
+*.suo
+
+# Local diagnostics and release staging
+*.log
+*.lnk
+*.zip
+SHA256SUMS.txt
+dist/
+Thumbs.db
+Desktop.ini
