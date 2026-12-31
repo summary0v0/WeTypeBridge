@@ -7,13 +7,13 @@ $options = @('/nologo','/utf8output','/codepage:65001','/optimize+','/warn:4','/
     "/r:$framework\WPF\UIAutomationClient.dll",'/r:System.Drawing.dll','/r:System.Windows.Forms.dll','/r:Microsoft.CSharp.dll')
 Push-Location -LiteralPath $PSScriptRoot
 try {
-    & $compiler @options /target:exe /out:Checks.exe Engine.cs Checks.cs
+    & $compiler @options /target:exe /out:Checks.exe Engine.cs Session.cs Checks.cs
     if($LASTEXITCODE -ne 0){throw 'Tests did not compile.'}
     & .\Checks.exe
     if($LASTEXITCODE -ne 0){throw 'Tests failed.'}
-    & $compiler @options /target:winexe /win32icon:Mic.ico /out:WeTypeBridge-4.exe Engine.cs Tray.cs
+    & $compiler @options /target:winexe /win32icon:Mic.ico /out:WeTypeBridge-4.1.exe Engine.cs Session.cs Bridge.cs Settings.cs
     if($LASTEXITCODE -ne 0){throw 'Compilation failed.'}
-    Get-FileHash -Algorithm SHA256 -LiteralPath .\WeTypeBridge-4.exe
+    Get-FileHash -Algorithm SHA256 -LiteralPath .\WeTypeBridge-4.1.exe
 } finally {
     Pop-Location
 }

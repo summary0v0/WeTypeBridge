@@ -10,6 +10,7 @@ obj/
 
 # Local diagnostics and release staging
 *.log
+settings.ini
 *.lnk
 *.zip
 SHA256SUMS.txt

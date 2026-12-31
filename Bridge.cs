@@ -1,49 +1,53 @@
 using System;
 using System.IO;
-using System.Drawing;
 using System.Diagnostics;
 using System.Windows.Forms;
 using System.Reflection;
 using System.Threading;
 
-[assembly: AssemblyTitle("微信语音空格助手 4")]
+[assembly: AssemblyTitle("微信语音空格助手 4.1")]
 [assembly: AssemblyDescription("仅在 Codex 空聊天框使用微信输入法原快捷键")]
-[assembly: AssemblyVersion("4.0.0.0")]
+[assembly: AssemblyVersion("4.1.0.0")]
 
 namespace WeTypeBridge {
     internal static class Program {
-        [STAThread] static void Main(){
-            bool first;
-            using(var mutex=new Mutex(true,@"Local\CodexWeTypeSpaceHelper_d48a69a4",out first)) {
-                if(!first){
-                    MessageBox.Show("助手已在运行。如果仍是旧版，请先从任务栏托盘退出旧版。","微信语音空格助手 4");
+        [STAThread] static void Main(string[] args){
+            using(var session=new Session(Session.Instance,args)){
+                if(!session.First){
+                    if(!session.Background && session.Legacy)
+                        MessageBox.Show("旧版助手正在运行。请先在托盘中退出旧版，再打开设置。","WeTypeBridge");
                     return;
                 }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                try{using(Tray tray=new Tray()){Application.Run();}}
-                finally{mutex.ReleaseMutex();}
+                using(var bridge=new Bridge(session)){Application.Run();}
             }
         }
     }
     internal static class Login {
         internal static readonly string Folder=Environment.GetFolderPath(Environment.SpecialFolder.Startup);
         internal static readonly string Link=Path.Combine(Folder,"WeTypeBridge-Codex.lnk");
-        internal static bool Enabled(){return File.Exists(Link);}
-        internal static void Change(){
+        internal static bool Enabled(){return Access(null);}
+        internal static void Change(bool enable){Access(enable);}
+        static bool Access(bool? enable){
             if(String.IsNullOrEmpty(Folder)||!Directory.Exists(Folder))throw new IOException();
+            bool exists=File.Exists(Link);
+            if(!exists&&enable!=true)return false;
             dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
             dynamic shortcut=shell.CreateShortcut(Link);
-            if(Enabled()){
-                if(!String.Equals((string)shortcut.TargetPath,Application.ExecutablePath,StringComparison.OrdinalIgnoreCase)
-                    ||!String.IsNullOrEmpty((string)shortcut.Arguments))throw new InvalidOperationException();
-                File.Delete(Link);
-            }else{
+            if(exists&&!Preferences.OwnsShortcut((string)shortcut.TargetPath,(string)shortcut.Arguments,Application.ExecutablePath))
+                throw new InvalidOperationException();
+            if(!enable.HasValue)return exists&&String.Equals((string)shortcut.Arguments,Session.BackgroundArg,StringComparison.OrdinalIgnoreCase);
+            if(enable.Value){
                 shortcut.TargetPath=Application.ExecutablePath;
+                shortcut.Arguments=Session.BackgroundArg;
                 shortcut.WorkingDirectory=Path.GetDirectoryName(Application.ExecutablePath);
                 shortcut.Description="微信语音空格助手 · 仅适配 Codex 空聊天框";
                 shortcut.Save();
+            }else if(exists){
+                File.Delete(Link);
             }
+            return enable.Value;
         }
     }
     internal static class Log {
@@ -97,18 +101,19 @@ namespace WeTypeBridge {
                 return new Voice(start,stop);
             }catch{Dispose();return default(Voice);}
         }
+        internal void Reset(){Dispose();retry=0;}
         public void Dispose(){if(key!=null)key.Dispose();key=null;}
     }
-    internal sealed class Tray:IDisposable {
-        const string Title="微信语音空格助手 4";
+    internal sealed class Bridge : IDisposable {
+        readonly Session session;
         readonly KeyWindow hot=new KeyWindow();
-        readonly NotifyIcon icon=new NotifyIcon();
-        readonly ContextMenuStrip menu=new ContextMenuStrip();
-        readonly ToolStripMenuItem note=new ToolStripMenuItem("Ctrl + Alt + 4 启动，原键结束");
-        readonly ToolStripMenuItem login=new ToolStripMenuItem("Windows 登录时启动");
-        readonly ToolStripMenuItem direct=new ToolStripMenuItem("简易模式 · 手动确认空框");
-        readonly ToolStripMenuItem prep=new ToolStripMenuItem("只选中空格，我自己按原键");
-        readonly ToolStripMenuItem automatic=new ToolStripMenuItem("原快捷键 Ctrl + Alt + 1 自动补位");
+        readonly string preferences=Path.Combine(Log.Folder,"settings.ini");
+        SettingsWindow settings;
+        internal bool Paused {get;private set;}
+        internal bool Automatic {get;private set;}
+        internal bool PrepareOnly {get;private set;}
+        internal bool Direct {get;set;}
+        internal string Status {get;private set;}
         readonly Gate gate=new Gate();
         readonly VoiceStatus voice=new VoiceStatus();
         readonly Chord chord=new Chord();
@@ -116,7 +121,7 @@ namespace WeTypeBridge {
         volatile bool live;
         bool inApp;
         readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer();
-        readonly Icon logo;
+
         readonly Stopwatch time=Stopwatch.StartNew();
         readonly AutoResetEvent signal=new AutoResetEvent(false);
         volatile bool closed;
@@ -131,45 +136,51 @@ namespace WeTypeBridge {
         int pid;
         bool registered,conflict;
         long lastPress=-3000;
-        internal Tray(){
-            logo=Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        internal Bridge(Session appSession){
+            session=appSession;
             hot.Pressed=OnKey;
-            note.Enabled=false;menu.Items.Add(note);
-            menu.Items.Add("说明和诊断记录",null,(s,e)=>Help());
-            menu.Items.Add(new ToolStripSeparator());
-            direct.CheckOnClick=true;prep.CheckOnClick=true;
-            direct.Click+=(s,e)=>{
-                if(direct.Checked&&MessageBox.Show("仅在你确认 Codex 聊天框完全为空时按 Ctrl + Alt + 4。此模式不检查框内文字和焦点控件，在 Codex 其他位置使用可能覆盖选区。仅本次运行启用？",Title,MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)direct.Checked=false;
-                Log.Add("direct="+direct.Checked);
-            };
-            automatic.CheckOnClick=true;automatic.Checked=true;
-            automatic.CheckedChanged+=(s,e)=>{epoch++;chord.Reset();gate.Reset();Log.Add("auto="+automatic.Checked);};
-            menu.Items.Add(automatic);menu.Items.Add(direct);menu.Items.Add(prep);menu.Items.Add(login);
-            menu.Opening+=(s,e)=>{login.Checked=Login.Enabled();};
-            login.Click+=(s,e)=>{
-                try{Login.Change();login.Checked=Login.Enabled();
-                   Notice(login.Checked?"已启用登录时启动":"已关闭登录时启动，本次仍在运行");}
-                catch{Notice("请在 Windows 启动文件夹检查 WeTypeBridge-Codex.lnk");}
-            };
-            menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("退出助手",null,(s,e)=>Application.ExitThread());
-            icon.Icon=logo;icon.Text=Title+" · Ctrl+Alt+4";icon.ContextMenuStrip=menu;
-            icon.DoubleClick+=(s,e)=>Help();icon.Visible=true;
-            Log.Add("READY version=4.0 auto+manual");
+            Status="已就绪";
+            string[] saved=new string[0];
+            try{if(File.Exists(preferences))saved=File.ReadAllLines(preferences);}
+            catch(IOException){}catch(UnauthorizedAccessException){}
+            Automatic=Preferences.Read(saved,"automatic",true);
+            PrepareOnly=Preferences.Read(saved,"prepareOnly",false);
+            Log.Add("READY version=4.1 mode="+(session.Background?"background":"settings"));
             Thread w=new Thread(Worker);w.IsBackground=true;w.SetApartmentState(ApartmentState.MTA);w.Start();
-            timer.Interval=60;timer.Tick+=(s,e)=>Tick();timer.Start();Tick();
+            timer.Interval=60;timer.Tick+=(s,e)=>Tick();timer.Start();
         }
-        void Notice(string s){note.Text=s;icon.BalloonTipTitle=Title;icon.BalloonTipText=s;icon.ShowBalloonTip(3800);}
-        void Help(){
-            string tail="";
-            try{string[] lines=File.ReadAllLines(Log.FileName,System.Text.Encoding.UTF8);int n=Math.Min(7,lines.Length);tail=String.Join(Environment.NewLine,lines,lines.Length-n,n);}catch{}
-            MessageBox.Show("原键左 Ctrl + 左 Alt + 1 仍由微信响应。助手看到语音启动时只在空聊天框补位。\n\n备用方式是短按 Ctrl + Alt + 主键盘 4 并全部松开，等微信浮窗出现后说话。两种方式均用左 Ctrl + 左 Alt + 1 结束。\n\n"+
-            "助手不会接管原快捷键。如果微信没有自动启动，看到空格已选中后，亲自按原键即可开始。右键可选“只选中空格”。\n\n"+
-            note.Text+"\n\n"+tail+"\n\n"+Log.FileName,Title);
+        internal void SetOptions(bool automatic,bool prepareOnly){
+            Automatic=automatic;PrepareOnly=prepareOnly;
+            epoch++;chord.Reset();gate.Reset();
+            try{
+                Directory.CreateDirectory(Log.Folder);
+                File.WriteAllLines(preferences, Preferences.Encode(Automatic,PrepareOnly));
+                Notice("设置已保存");
+            }catch(IOException){Notice("无法保存，仅本次生效");}
+            catch(UnauthorizedAccessException){Notice("无法保存，仅本次生效");}
+        }
+        internal void SetPaused(bool value){
+            epoch++;Unbind();gate.Reset();chord.Reset();voice.Reset();
+            window=IntPtr.Zero;pid=0;cached=null;inApp=false;Paused=value;
+            timer.Interval=90;
+            Notice(value?"适配已暂停":"已恢复适配");
+            Log.Add(value?"PAUSE":"RESUME");
+        }
+        void OpenSettings(){
+            if(settings==null||settings.IsDisposed)settings=new SettingsWindow(this);
+            if(!settings.Visible)settings.Show();
+            if(settings.WindowState==FormWindowState.Minimized)settings.WindowState=FormWindowState.Normal;
+            settings.Activate();
+        }
+        internal void Notice(string text){
+            Status=text;
+            if(settings!=null&&!settings.IsDisposed)settings.UpdateStatus();
         }
         void Unbind(){if(registered)Native.UnregisterHotKey(hot.Handle,KeyWindow.Id);registered=false;}
         void Tick(){
             if(closed)return;
+            if(session.ShowRequested())OpenSettings();
+            if(Paused)return;
             IntPtr hwnd=Native.GetForegroundWindow();
             int current=Native.Pid(hwnd);
             if(window!=hwnd||pid!=current){
@@ -187,13 +198,12 @@ namespace WeTypeBridge {
             var job=pending;
             if(job!=null&&completion!=null){
                 string msg=completion;completion=null;pending=null;
-                if(msg.StartsWith("!")&&source==Signal.None)Notice(msg.Substring(1));else note.Text=msg.TrimStart('!');
-                icon.Text=Title+" · "+note.Text;
+                Notice(msg.TrimStart('!'));
             }else if(job!=null&&job.Time>3250&&job.Time<3380){
                 Log.Add("TIMEOUT stage="+job.stage);
-                Notice("未完成，右键可选简易模式。请先确认空框。");
+                Notice("未完成，可打开设置选择简易模式。请先确认空框。");
             }
-            if(!inApp||!automatic.Checked||window!=Native.GetForegroundWindow())return;
+            if(!inApp||!Automatic||window!=Native.GetForegroundWindow())return;
             var v=voice.Sample(time.ElapsedMilliseconds);
             if(window!=Native.GetForegroundWindow())return;
             var why=gate.Check(chord.Step(Native.Mask()),v,time.ElapsedMilliseconds);
@@ -208,7 +218,7 @@ namespace WeTypeBridge {
                 var sw=Stopwatch.StartNew();
                 try{
                     var ed=Editor.Lookup(hwnd,app);
-                    if(!closed&&ed!=null)cached=ed;
+                    if(!closed&&!Paused&&ed!=null)cached=ed;
                     Log.Add("EDITOR ready="+(ed!=null)+" elapsedMs="+sw.ElapsedMilliseconds);
                 }catch(Exception ex){Log.Add("EDITOR error="+ex.GetType().Name);}
                 finally{warming=false;}
@@ -216,11 +226,11 @@ namespace WeTypeBridge {
             w.IsBackground=true;w.SetApartmentState(ApartmentState.MTA);w.Start();
         }
         void OnKey(){
-            if(closed||conflict||!registered||pending!=null||time.ElapsedMilliseconds-lastPress<700)return;
+            if(closed||Paused||conflict||!registered||pending!=null||time.ElapsedMilliseconds-lastPress<700)return;
             if(Native.GetForegroundWindow()!=window||Native.Pid(window)!=pid||!Native.Codex(pid))return;
             lastPress=time.ElapsedMilliseconds;
             int version=epoch;
-            source=Signal.None;only=prep.Checked;bypass=direct.Checked;
+            source=Signal.None;only=PrepareOnly;bypass=Direct;
             pending=new Port(window,pid,()=>!closed&&version==epoch,cached,bypass,false);
             signal.Set();
         }
@@ -243,15 +253,16 @@ namespace WeTypeBridge {
                     case Outcome.Prepared:completion=auto?"已发出补位动作":"已发出选中动作 · 请按原键";break;
                     case Outcome.Ignored:completion="已有输入或焦点改变 · 已跳过";break;
                     case Outcome.Unavailable:completion="!请先启动微信输入法";break;
-                    case Outcome.NotEditor:completion="!未确认聊天框，请点进空框或右键选择简易模式";break;
+                    case Outcome.NotEditor:completion="!未确认聊天框，请点进空框或在设置中选择简易模式";break;
                     case Outcome.Held:completion="!请短按并松开所有组合键";break;
                     default:completion="!未完成，请检查焦点和空格。可试简易模式";break;
                 }
             }
         }
         public void Dispose(){
-            closed=true;epoch++;signal.Set();timer.Stop();Unbind();icon.Visible=false;
-            voice.Dispose();icon.Dispose();menu.Dispose();timer.Dispose();hot.Dispose();logo.Dispose();
+            closed=true;epoch++;signal.Set();timer.Stop();Unbind();
+            if(settings!=null&&!settings.IsDisposed)settings.Dispose();
+            voice.Dispose();timer.Dispose();hot.Dispose();
             Log.Add("EXIT");
         }
     }

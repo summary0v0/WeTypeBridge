@@ -1,4 +1,4 @@
-// Only fake focus, selection, and key output. This test does not instantiate DesktopPort or Tray.
+// Fake input and editor state, isolated named synchronization objects and in-memory preferences.
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -118,7 +118,55 @@ namespace WeTypeBridge {
             Keys(ActionKey.Space,"20+ 20-");
             Keys(ActionKey.SelectSpace,"A0+ 25+ 25- A0-");
             Keys(ActionKey.WeType,"A2+ A4+ 31+ 31- A4- A2-");
-            Console.WriteLine("PASS "+n+" checks, mock only");
+            CheckSession();
+            CheckPreferences();
+            Console.WriteLine("PASS "+n+" checks, no desktop interaction");
+        }
+        static void CheckSession(){
+            string[] manual=new string[0],login=new[]{"--background"};
+            Assert(!Session.IsBackground(manual),"manual launch opens settings");
+            Assert(Session.IsBackground(login)&&Session.IsBackground(new[]{"--BACKGROUND"}),"background flag");
+            Assert(!Session.IsBackground(new[]{"--background","extra"})&&!Session.IsBackground(new[]{"--unknown"}),"reject other argument lists");
+            string name=@"Local\WeTypeBridge_Test_"+Guid.NewGuid().ToString("N");
+            using(var primary=new Session(name,login)){
+                Assert(primary.First&&primary.Background&&!primary.Legacy&&!primary.ShowRequested(),"silent first login");
+                using(var duplicate=new Session(name,login)){
+                    Assert(!duplicate.First&&!duplicate.Legacy&&!primary.ShowRequested(),"duplicate login stays silent");
+                }
+                using(var second=new Session(name,manual)){
+                    Assert(!second.First&&!second.Legacy&&!second.ShowRequested(),"secondary launch cannot consume request");
+                }
+                Assert(primary.ShowRequested()&&!primary.ShowRequested(),"manual launch signals running instance once");
+                using(var third=new Session(name,manual)){
+                    Assert(primary.ShowRequested()&&!primary.ShowRequested(),"settings can be reopened again");
+                }
+            }
+            using(var manualFirst=new Session(name,manual)){
+                Assert(manualFirst.First&&!manualFirst.Background&&manualFirst.ShowRequested()&&!manualFirst.ShowRequested(),"manual first instance after clean exit");
+            }
+            // Older versions only held the mutex. Never touch the production instance name.
+            using(var old=new System.Threading.Mutex(true,name)){
+                try{
+                    using(var newcomer=new Session(name,manual)){
+                        Assert(!newcomer.First&&newcomer.Legacy&&!newcomer.ShowRequested(),"detect mutex-only legacy version");
+                    }
+                }finally{old.ReleaseMutex();}
+            }
+        }
+        static void CheckPreferences(){
+            foreach(bool automatic in new[]{true,false})foreach(bool prepare in new[]{true,false}){
+                string[] values=Preferences.Encode(automatic,prepare);
+                Assert(Preferences.Read(values,"automatic",!automatic)==automatic&&
+                       Preferences.Read(values,"prepareOnly",!prepare)==prepare,
+                       "round trip automatic="+automatic+", prepareOnly="+prepare);
+            }
+            Assert(Preferences.Read(new string[0],"automatic",true),"missing preference uses default");
+            Assert(!Preferences.Read(new[]{"prepareOnlyExtra=True","prepareOnly=invalid"},"prepareOnly",false),"invalid preference uses default");
+            const string exe=@"C:\Test Folder\WeTypeBridge.exe";
+            Assert(Preferences.OwnsShortcut(exe,"",exe)&&Preferences.OwnsShortcut(exe,null,exe),"recognize legacy shortcut");
+            Assert(Preferences.OwnsShortcut(exe.ToLowerInvariant(),"--BACKGROUND",exe),"recognize background shortcut");
+            Assert(!Preferences.OwnsShortcut(exe,"--background extra",exe),"preserve custom shortcut arguments");
+            Assert(!Preferences.OwnsShortcut(@"C:\Other\WeTypeBridge.exe","--background",exe),"preserve shortcut to another executable");
         }
     }
 }
